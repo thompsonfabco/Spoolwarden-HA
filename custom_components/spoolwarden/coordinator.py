@@ -17,6 +17,7 @@ from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 EVENT_ALERT = "spoolwarden_alert"
+ALERT_MAX_AGE = timedelta(minutes=5)  # an older alert is one Home Assistant slept through
 SUMMARY_INTERVAL = timedelta(minutes=5)
 ACTIVE_INTERVAL = timedelta(seconds=10)
 IDLE_INTERVAL = timedelta(seconds=60)
@@ -57,12 +58,18 @@ class HubCoordinator(DataUpdateCoordinator):
         for result in results:
             if isinstance(result, HubError) and needs_reauth(result):
                 raise ConfigEntryAuthFailed(str(result)) from result
+        # One failing route (the Hub answers 503 spoolman_unreachable when Spoolman is down) must not
+        # take the others with it: a route that fails keeps its last good answer.
+        data = dict(self.data or {})
         for key, result in zip(paths, results, strict=True):
-            if isinstance(result, HubError):
-                raise UpdateFailed(f"{paths[key]}: {result}") from result
-            if not isinstance(result, dict):
-                raise UpdateFailed(f"{paths[key]} did not return an object")
-        return dict(zip(paths, results, strict=True))
+            if isinstance(result, dict):
+                data[key] = result
+                continue
+            reason = str(result) if isinstance(result, HubError) else "did not return an object"
+            _LOGGER.debug("%s: %s", paths[key], reason)
+            if key == "hub" and "hub" not in data:
+                raise UpdateFailed(f"{paths[key]}: {reason}")
+        return data
 
 
 class PrinterCoordinator(DataUpdateCoordinator):
@@ -114,7 +121,7 @@ class PrinterCoordinator(DataUpdateCoordinator):
             raise UpdateFailed(str(err)) from err
         self.update_interval = ACTIVE_INTERVAL if any(
             ((detail.get("status") or row.get("summary") or {}).get("gcode_state"))
-            in ("RUNNING", "PREPARE", "INIT", "PAUSE")
+            in ("RUNNING", "PREPARE", "SLICING", "PAUSE")
             for row, detail in zip(printers.values(), details, strict=True)
         ) else IDLE_INTERVAL
         return dict(zip(printers, details, strict=True))
@@ -157,16 +164,26 @@ class EventFollower:
                 cursor = page["next"]
                 self._async_publish(page.get("events", []))
                 await self.store.async_save({"cursor": cursor})
+            test = page.get("test")
+            if isinstance(test, dict):
+                # The Hub's "send a test alert" (the command line or the Hub page): once per ask.
+                self._async_fire("test", test.get("title", ""), test.get("text", ""), {})
             if page.get("gap"):
                 await asyncio.gather(self.summary.async_request_refresh(), self.printers.async_request_refresh())
+
+    def _async_fire(self, key: str, title: str, text: str, subject: dict) -> None:
+        self.hass.bus.async_fire(EVENT_ALERT, {
+            "key": key, "title": title, "text": text, "subject": subject, "entry_id": self.entry.entry_id,
+        })
 
     def _async_publish(self, events: list) -> None:
         alert_keys = {
             kind: row["key"]
-            for row in self.summary.data["alerts"].get("types", [])
+            for row in (self.summary.data or {}).get("alerts", {}).get("types", [])
             for kind in row.get("events", [])
             if "key" in row
         }
+        oldest = dt_util.utcnow() - ALERT_MAX_AGE
         kinds = set()
         for event in events:
             kind = event.get("kind")
@@ -174,13 +191,13 @@ class EventFollower:
                 continue
             kinds.add(kind)
             if event.get("alert") is True:
-                self.hass.bus.async_fire(EVENT_ALERT, {
-                    "key": alert_keys.get(kind, kind),
-                    "title": event.get("title", ""),
-                    "text": event.get("text", ""),
-                    "subject": event.get("subject", {}),
-                    "entry_id": self.entry.entry_id,
-                })
+                at = dt_util.parse_datetime(event["at"]) if isinstance(event.get("at"), str) else None
+                if at is not None and at < oldest:
+                    continue
+                self._async_fire(
+                    alert_keys.get(kind, kind), event.get("title", ""), event.get("text", ""),
+                    event.get("subject", {}),
+                )
         if any(kind.startswith(_PRINTER_EVENT_PREFIXES) for kind in kinds):
             self.entry.async_create_task(self.hass, self.printers.async_request_refresh(), "Refresh Spoolwarden printers")
         if any(kind.startswith(_SUMMARY_EVENT_PREFIXES) for kind in kinds):
