@@ -4,27 +4,37 @@
     "step": {
       "user": {
         "title": "Connect to a Spoolwarden Hub",
-        "description": "Enter the Hub's host name or IP address, or the HTTPS address shown by `sudo spoolwarden pair --home-assistant`.",
-        "data": {"address": "Hub address"}
+        "description": "On the Hub, run `sudo spoolwarden pair --home-assistant`. It prints a pairing link that starts with `fkit://pair`, a six-digit code and the certificate fingerprint. Paste the link here, or enter the Hub's host name or IP address (add `:port` if the Hub does not use port 443 or 8710).",
+        "data": {"address": "Pairing link or Hub address"}
+      },
+      "different_hub": {
+        "title": "Another certificate",
+        "description": "The Hub at {address} does not have the certificate this entry ({name}) was paired with. That is expected after the Hub's certificate was replaced. If it is a different Hub, cancel and add it as a new entry: pairing here moves this entry's entities and history to it.",
+        "data": {"same_hub": "This is the same Hub, with a new certificate or address"}
       },
       "confirm": {
         "title": "Pair with Spoolwarden",
-        "description": "On the Hub at {address}, run `sudo spoolwarden pair --home-assistant`. Compare its certificate fingerprint with {fingerprint}. If it matches, enter the six-digit code from that command.",
+        "description": "Hub at {address}. {check}\n\nCertificate fingerprint:\n\n{fingerprint}\n\nEnter the six-digit code that `sudo spoolwarden pair --home-assistant` printed on the Hub.",
         "data": {"matches": "The fingerprints match", "code": "Home Assistant pairing code"}
       }
     },
     "error": {
-      "invalid_address": "Enter the Hub's HTTPS address, host name, or IP address.",
+      "invalid_address": "Enter the pairing link, or the Hub's host name or IP address.",
       "unreachable": "Could not reach the Hub over HTTPS.",
+      "fingerprint_mismatch": "The Hub's certificate is not the one in the pairing link. Check the address, or run the pairing command again.",
       "confirm_fingerprint": "Compare the fingerprint on the Hub before pairing.",
-      "invalid_code": "Use a current six-digit code from `sudo spoolwarden pair --home-assistant`.",
-      "cannot_pair": "The Hub did not complete pairing."
+      "confirm_same_hub": "Tick the box only if this is the same Hub.",
+      "invalid_code": "{hub_message}",
+      "not_viewer": "That code gives full access. Use the code from `sudo spoolwarden pair --home-assistant`, not one from the phone pairing.",
+      "cannot_pair": "The Hub did not complete pairing: {hub_message}"
     },
     "abort": {
       "already_configured": "This Hub is already configured.",
       "unreachable": "Could not reach the advertised Hub over HTTPS.",
       "certificate_changed": "The Hub certificate changed. Start again and compare the new fingerprint.",
-      "cannot_pair": "Could not verify the pairing. Start again with a new Home Assistant pairing code."
+      "cannot_pair": "Could not verify the pairing. Start again with a new Home Assistant pairing code.",
+      "reauth_successful": "The Hub is paired again.",
+      "reconfigure_successful": "The Hub address was updated."
     }
   }
 }

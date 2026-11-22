@@ -3,12 +3,15 @@
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
+from homeassistant.helpers.storage import Store
 import voluptuous as vol
 from yarl import URL
 
 from .client import HubClient, HubError
 from .const import CONF_FINGERPRINT, CONF_ORIGIN, CONF_VIEWER_TOKEN, DOMAIN, VERSION
-from .pairing import origin_from_address, presented_fingerprint, redeem_code
+from .pairing import (
+    PairTarget, find_hub, format_fingerprint, parse_address, redeem_code, require_viewer,
+)
 
 
 class SpoolwardenConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -17,6 +20,8 @@ class SpoolwardenConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
     _entry: ConfigEntry | None = None
     _address = ""
+    _link_fingerprint: str | None = None
+    _verified = False
 
     async def async_step_user(self, user_input: dict | None = None) -> ConfigFlowResult:
         """Read the address entered by the person setting up the integration."""
@@ -24,12 +29,12 @@ class SpoolwardenConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             self._address = user_input["address"]
             try:
-                origin = origin_from_address(self._address)
+                target = parse_address(self._address)
             except ValueError:
                 errors["address"] = "invalid_address"
             else:
                 try:
-                    return await self._show_hub(origin)
+                    return await self._show_hub(target)
                 except HubError as err:
                     errors["base"] = err.code
         return self.async_show_form(
@@ -42,10 +47,9 @@ class SpoolwardenConfigFlow(ConfigFlow, domain=DOMAIN):
         """Offer the same fingerprint comparison for an advertised Hub."""
         if not discovery_info.port:
             return self.async_abort(reason="unreachable")
+        origin = URL.build(scheme="https", host=str(discovery_info.ip_address), port=discovery_info.port)
         try:
-            return await self._show_hub(
-                URL.build(scheme="https", host=str(discovery_info.ip_address), port=discovery_info.port)
-            )
+            return await self._show_hub(PairTarget((origin,)))
         except (ValueError, HubError):
             return self.async_abort(reason="unreachable")
 
@@ -61,24 +65,46 @@ class SpoolwardenConfigFlow(ConfigFlow, domain=DOMAIN):
         self._address = self._entry.data[CONF_ORIGIN]
         return await self.async_step_user(user_input)
 
-    async def _show_hub(self, origin: URL) -> ConfigFlowResult:
+    async def _show_hub(self, target: PairTarget) -> ConfigFlowResult:
         """Probe without credentials, then reserve the certificate identity."""
-        fingerprint = await presented_fingerprint(origin)
+        origin, fingerprint = await find_hub(target)
+        if target.fingerprint is not None and target.fingerprint != fingerprint:
+            raise HubError("fingerprint_mismatch", "The Hub's certificate is not the one in the pairing link.")
+        self._link_fingerprint = target.fingerprint
         existing = await self.async_set_unique_id(fingerprint)
         if self._entry is None:
-            self._abort_if_unique_id_configured()
+            # An advertised Hub that moved to a new address keeps its entry and follows the address.
+            self._abort_if_unique_id_configured(updates={CONF_ORIGIN: str(origin)})
         elif existing is not None and existing.entry_id != self._entry.entry_id:
             return self.async_abort(reason="already_configured")
         self._origin = origin
         self._fingerprint = fingerprint
+        self._verified = target.fingerprint is not None
         self.context["title_placeholders"] = {"name": origin.host}
+        if self._entry is not None and self._entry.unique_id != fingerprint:
+            return await self.async_step_different_hub()
         return await self.async_step_confirm()
+
+    async def async_step_different_hub(self, user_input: dict | None = None) -> ConfigFlowResult:
+        """Ask before a pairing replaces a Hub with another certificate."""
+        errors = {}
+        if user_input is not None:
+            if user_input["same_hub"] is True:
+                return await self.async_step_confirm()
+            errors["same_hub"] = "confirm_same_hub"
+        return self.async_show_form(
+            step_id="different_hub",
+            data_schema=vol.Schema({vol.Required("same_hub", default=False): bool}),
+            description_placeholders={"address": str(self._origin), "name": self._entry.title},
+            errors=errors,
+        )
 
     async def async_step_confirm(self, user_input: dict | None = None) -> ConfigFlowResult:
         """Require a match before sending a code or accepting a viewer token."""
         errors = {}
+        hub_message = ""
         if user_input is not None:
-            if user_input["matches"] is not True:
+            if not self._verified and user_input["matches"] is not True:
                 errors["matches"] = "confirm_fingerprint"
             else:
                 session = async_get_clientsession(self.hass)
@@ -86,33 +112,47 @@ class SpoolwardenConfigFlow(ConfigFlow, domain=DOMAIN):
                     token = await redeem_code(
                         session, self._origin, self._fingerprint, user_input["code"].strip(), VERSION
                     )
+                    client = HubClient(session, str(self._origin), self._fingerprint, token, VERSION)
+                    await require_viewer(session, client, self._origin, self._fingerprint, token, VERSION)
+                    info = await client.get_json("/api/info")
                 except HubError as err:
                     if err.code == "certificate_changed":
                         return self.async_abort(reason="certificate_changed")
                     errors["base"] = err.code
+                    hub_message = err.hub_message or str(err)
                 else:
-                    client = HubClient(session, str(self._origin), self._fingerprint, token, VERSION)
-                    try:
-                        info = await client.get_json("/api/info")
-                    except HubError as err:
-                        if err.code == "certificate_changed":
-                            return self.async_abort(reason="certificate_changed")
-                        return self.async_abort(reason="cannot_pair")
-                    title = info.get("name") if isinstance(info, dict) else None
-                    data = {
-                        CONF_ORIGIN: str(self._origin),
-                        CONF_FINGERPRINT: self._fingerprint,
-                        CONF_VIEWER_TOKEN: token,
-                    }
-                    if self._entry is not None:
-                        return self.async_update_reload_and_abort(
-                            self._entry, unique_id=self._fingerprint, title=title or self._entry.title, data=data
-                        )
-                    return self.async_create_entry(title=title or self._origin.host, data=data)
-        groups = " ".join(self._fingerprint[i:i + 4] for i in range(0, 64, 4)).upper()
+                    return await self._finish(info, token)
+        schema = {vol.Required("code"): str}
+        if not self._verified:
+            schema = {vol.Required("matches", default=False): bool, **schema}
         return self.async_show_form(
             step_id="confirm",
-            data_schema=vol.Schema({vol.Required("matches", default=False): bool, vol.Required("code"): str}),
-            description_placeholders={"address": str(self._origin), "fingerprint": groups},
+            data_schema=vol.Schema(schema),
+            description_placeholders={
+                "address": str(self._origin),
+                "fingerprint": format_fingerprint(self._fingerprint),
+                "check": (
+                    "The fingerprint in your link matches the Hub's certificate."
+                    if self._verified else
+                    "Compare its certificate fingerprint with the one the Hub printed, then tick the box."
+                ),
+                "hub_message": hub_message,
+            },
             errors=errors,
+        )
+
+    async def _finish(self, info: object, token: str) -> ConfigFlowResult:
+        title = info.get("name") if isinstance(info, dict) else None
+        data = {
+            CONF_ORIGIN: str(self._origin),
+            CONF_FINGERPRINT: self._fingerprint,
+            CONF_VIEWER_TOKEN: token,
+        }
+        if self._entry is None:
+            return self.async_create_entry(title=title or self._origin.host, data=data)
+        if self._entry.unique_id != self._fingerprint:
+            # Another certificate may be another Hub: its event numbering is not this one's.
+            await Store(self.hass, 1, f"{DOMAIN}.{self._entry.entry_id}.events").async_remove()
+        return self.async_update_reload_and_abort(
+            self._entry, unique_id=self._fingerprint, title=title or self._entry.title, data=data
         )
