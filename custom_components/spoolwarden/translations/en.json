@@ -1,0 +1,30 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Connect to a Spoolwarden Hub",
+        "description": "Enter the Hub's host name or IP address, or the HTTPS address shown by `sudo spoolwarden pair --home-assistant`.",
+        "data": {"address": "Hub address"}
+      },
+      "confirm": {
+        "title": "Pair with Spoolwarden",
+        "description": "On the Hub at {address}, run `sudo spoolwarden pair --home-assistant`. Compare its certificate fingerprint with {fingerprint}. If it matches, enter the six-digit code from that command.",
+        "data": {"matches": "The fingerprints match", "code": "Home Assistant pairing code"}
+      }
+    },
+    "error": {
+      "invalid_address": "Enter the Hub's HTTPS address, host name, or IP address.",
+      "unreachable": "Could not reach the Hub over HTTPS.",
+      "confirm_fingerprint": "Compare the fingerprint on the Hub before pairing.",
+      "invalid_code": "Use a current six-digit code from `sudo spoolwarden pair --home-assistant`.",
+      "cannot_pair": "The Hub did not complete pairing."
+    },
+    "abort": {
+      "already_configured": "This Hub is already configured.",
+      "unreachable": "Could not reach the advertised Hub over HTTPS.",
+      "certificate_changed": "The Hub certificate changed. Start again and compare the new fingerprint.",
+      "cannot_pair": "Could not verify the pairing. Start again with a new Home Assistant pairing code."
+    }
+  }
+}
