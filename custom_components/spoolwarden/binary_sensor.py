@@ -49,10 +49,11 @@ class PrinterBinarySensor(CoordinatorEntity, BinarySensorEntity):
     def __init__(self, entry: SpoolwardenEntry, printer_id: str, name: str) -> None:
         super().__init__(entry.runtime_data.printers)
         self._printer_id = printer_id
+        self._paused = name == "Paused"
         self._attr_unique_id = f"{entry.entry_id}:{printer_id}:{name.lower()}"
         self._attr_name = name
         self._attr_device_info = printer_info(entry, printer_id)
-        if name == "Problem":
+        if not self._paused:
             self._attr_device_class = BinarySensorDeviceClass.PROBLEM
 
     @property
@@ -63,12 +64,12 @@ class PrinterBinarySensor(CoordinatorEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         data = self.coordinator.data.get(self._printer_id, {})
         status = printer_status(data)
-        if self.name == "Paused":
+        if self._paused:
             state = status.get("gcode_state")
             return state == "PAUSE" if state and state != "UNKNOWN" else None
         state = (data.get("printer") or {}).get("state")
         return bool(
             status.get("print_error") or status.get("hms")
-            or state in ("offline", "wrong_code", "auth_failed", "cert_changed", "error",
+            or state in ("offline", "wrong_code", "cert_changed", "unauthorized",
                          "klippy_not_ready", "needs_developer_mode")
         ) if state else None
