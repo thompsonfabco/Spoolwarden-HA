@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import datetime
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.const import PERCENTAGE, UnitOfInformation, UnitOfMass, UnitOfTemperature, UnitOfTime
@@ -25,15 +26,21 @@ class Reading:
     device_class: SensorDeviceClass | None = None
     state_class: SensorStateClass | None = None
     attributes: Callable[[dict], dict] | None = None
+    last_reset: Callable[[], datetime] | None = None
 
 
-def _month_grams(data: dict) -> float | None:
+def _month_grams(analytics: dict) -> float | None:
     month = dt_util.utcnow().strftime("%Y-%m")
-    return next((row.get("grams") for row in data["analytics"].get("months", []) if row.get("month") == month), None)
+    return next((row.get("grams") for row in analytics.get("months", []) if row.get("month") == month), None)
 
 
-def _spools(data: dict) -> list:
-    return data["low_spools"].get("spools") or []
+def _month_start() -> datetime:
+    """The Hub counts calendar months in UTC."""
+    return dt_util.utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def _spools(low_spools: dict) -> list:
+    return low_spools.get("spools") or []
 
 
 def _temperature(data: dict, component: str) -> float | None:
@@ -48,8 +55,11 @@ MEASUREMENT = SensorStateClass.MEASUREMENT
 HUB_READINGS = (
     Reading("spools_low", "Spools running low", lambda data: len(_spools(data)),
             attributes=lambda data: {"spools": _spools(data)}),
-    Reading("month_grams", "Filament used this month", _month_grams, UnitOfMass.GRAMS, SensorDeviceClass.WEIGHT),
+    Reading("month_grams", "Filament used this month", _month_grams, UnitOfMass.GRAMS, SensorDeviceClass.WEIGHT,
+            SensorStateClass.TOTAL, last_reset=_month_start),
 )
+# The summary route each Hub reading comes from: a route that is down leaves only its own sensors unavailable.
+HUB_SOURCES = {"spools_low": "low_spools", "month_grams": "analytics"}
 PRINTER_READINGS = (
     Reading("state", "State", lambda data: (
         printer_status(data).get("gcode_state") if data["printer"].get("state") in ("connected", "unknown_model")
@@ -83,6 +93,7 @@ class SpoolwardenSensor(CoordinatorEntity, SensorEntity):
         self._attr_native_unit_of_measurement = reading.unit
         self._attr_device_class = reading.device_class
         self._attr_state_class = reading.state_class
+        self._last_reset = reading.last_reset
         self._attr_device_info = hub_info(entry) if printer_id is None else printer_info(entry, printer_id)
         self._reading = reading
         self._data = data
@@ -97,6 +108,10 @@ class SpoolwardenSensor(CoordinatorEntity, SensorEntity):
         return self._reading.value(data) if data is not None else None
 
     @property
+    def last_reset(self) -> datetime | None:
+        return self._last_reset() if self._last_reset else None
+
+    @property
     def extra_state_attributes(self) -> dict | None:
         data = self._data(self.coordinator.data)
         return self._reading.attributes(data) if data is not None and self._reading.attributes else None
@@ -104,7 +119,7 @@ class SpoolwardenSensor(CoordinatorEntity, SensorEntity):
 
 def _disks(data: dict) -> dict[str, dict]:
     return {
-        disk["path_label"]: disk for disk in data["storage"].get("filesystems", [])
+        disk["path_label"]: disk for disk in data.get("storage", {}).get("filesystems", [])
         if isinstance(disk.get("path_label"), str)
     }
 
@@ -112,7 +127,10 @@ def _disks(data: dict) -> dict[str, dict]:
 async def async_setup_entry(hass: HomeAssistant, entry: SpoolwardenEntry, async_add_entities: AddEntitiesCallback) -> None:
     """Register Hub sensors and add sensors as printers, disks and slots appear."""
     summary, printers = entry.runtime_data.summary, entry.runtime_data.printers
-    async_add_entities([SpoolwardenSensor(entry, summary, reading, lambda data: data) for reading in HUB_READINGS])
+    async_add_entities([
+        SpoolwardenSensor(entry, summary, reading, lambda data, route=HUB_SOURCES[reading.key]: data.get(route))
+        for reading in HUB_READINGS
+    ])
 
     def disk_sensors(key: str) -> Iterable[SpoolwardenSensor]:
         title = _disks(summary.data)[key].get("title") or key
