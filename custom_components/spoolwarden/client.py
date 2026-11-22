@@ -19,12 +19,14 @@ class HubError(Exception):
     """A Hub request failure with a stable code and any HTTP status received."""
 
     def __init__(
-        self, code: str, message: str, status: int | None = None, *, api_code: str | None = None
+        self, code: str, message: str, status: int | None = None, *, api_code: str | None = None,
+        hub_message: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
         self.api_code = api_code
+        self.hub_message = hub_message
 
 
 def _https_origin(value: str) -> URL:
@@ -98,7 +100,7 @@ class HubClient:
                 if 300 <= status < 400:
                     raise HubError("redirect", "The Hub redirected the API request. Check the configured address.", status)
                 if not 200 <= status < 300:
-                    api_code = None
+                    api_code = hub_message = None
                     if response.content_length is not None and response.content_length <= 4096:
                         try:
                             body = await response.json()
@@ -107,8 +109,11 @@ class HubClient:
                         else:
                             if isinstance(body, dict) and isinstance(body.get("error"), str):
                                 api_code = body["error"]
+                            if isinstance(body, dict) and isinstance(body.get("message"), str):
+                                hub_message = body["message"]
                     raise HubError(
-                        "http_error", f"The Hub refused the API request (HTTP {status}).", status, api_code=api_code
+                        "http_error", hub_message or f"The Hub refused the API request (HTTP {status}).", status,
+                        api_code=api_code, hub_message=hub_message,
                     )
                 yield response
         except aiohttp.ServerFingerprintMismatch:
