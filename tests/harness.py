@@ -123,9 +123,13 @@ class FakeHub:
         self.failing: dict[str, tuple[int, dict]] = {}   # route -> (status, body) for any GET
         self.calls = Counter()
         self.active_token = "viewer-token"
+        self.pairing_role = "viewer"
+        self.token_role = "viewer"
         self.pairing_count = 0
         self.full_access = False          # the code makes an unscoped token (a phone code)
+        self.reports_pairing_role = False # older Hubs return only the token
         self.revoked: list[str] = []
+        self.post_calls: list[tuple[str, dict]] = []
         self.event_pages: asyncio.Queue = asyncio.Queue()
         self.event_queries: list[dict] = []
         self.segment = b""
@@ -137,12 +141,33 @@ class FakeHub:
         assert request.headers.get("X-Spoolwarden-Client", "").startswith("home-assistant/")
         if route == "pair" and request.method == "POST":
             return await self._pair(request)
+        if route == "info" and request.method == "GET" and "Authorization" not in request.headers:
+            return web.json_response(deepcopy(self.pages[route]))
         if request.headers.get("Authorization") != f"Bearer {self.active_token}":
             return web.json_response({"error": "unauthorized", "message": "Pair with the Hub first."}, status=401)
         if route == "pair" and request.method == "DELETE":
             # api.py unpair: only the calling token goes.
             self.revoked.append(self.active_token)
             return web.json_response({"revoked": True})
+        if request.method == "POST":
+            if self.token_role != "ha-control" and not self.full_access:
+                return web.json_response(
+                    {"error": "forbidden",
+                     "message": "a viewer token may only read Hub status, printers, spools and health"},
+                    status=403,
+                )
+            if route in self.failing:
+                status, body = self.failing[route]
+                return web.json_response(body, status=status)
+            body = await request.json()
+            self.post_calls.append((route, body))
+            if route.endswith("/command"):
+                return web.json_response({"ok": True, "reply": {"ok": True, "reply": {"result": "success"}}})
+            if route.endswith("/load"):
+                return web.json_response({"ok": True, "confirmed": True})
+            if route.endswith("/unload"):
+                return web.json_response({"ok": True, "moved_back": []})
+            return web.json_response({"error": "not_found", "message": "not found"}, status=404)
         assert request.method == "GET"
         if route in self.failing:
             status, body = self.failing[route]
@@ -177,9 +202,13 @@ class FakeHub:
         if code != CODE:
             return web.json_response({"error": "unauthorized", "message": WRONG_MESSAGE}, status=401)
         self.pairing_count += 1
-        self.active_token = f"viewer-token-{self.pairing_count}"
-        # api.py pair: the answer is the token only, never the role.
-        return web.json_response({"token": self.active_token})
+        prefix = "control-token" if self.pairing_role == "ha-control" else "viewer-token"
+        self.active_token = f"{prefix}-{self.pairing_count}"
+        self.token_role = self.pairing_role
+        answer = {"token": self.active_token}
+        if self.reports_pairing_role:
+            answer["role"] = None if self.full_access else self.pairing_role
+        return web.json_response(answer)
 
     async def start(self) -> tuple[URL, str]:
         cert_dir = self.testcase.enterContext(tempfile.TemporaryDirectory())

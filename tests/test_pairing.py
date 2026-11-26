@@ -64,6 +64,20 @@ class TestParseAddress(unittest.TestCase):
 
 
 class TestPairingExchange(unittest.IsolatedAsyncioTestCase):
+    async def test_the_code_can_be_pasted_as_the_hub_prints_it(self):
+        hub = FakeHub(self)
+        hub.reports_pairing_role = True
+        origin, pin = await hub.start()
+        async with aiohttp.ClientSession() as session:
+            for code in ("12 3456", "123  456", "123-456"):
+                with self.subTest(code=code), self.assertRaises(HubError) as refused:
+                    await redeem_code(session, origin, pin, code, "0.1.0")
+                self.assertEqual(refused.exception.code, "invalid_code")
+            self.assertEqual(hub.calls["POST", "pair"], 0)
+            printed = f"{CODE[:3]} {CODE[3:]}"
+            self.assertEqual(await redeem_code(session, origin, pin, printed, "0.1.0"), "viewer-token-1")
+        self.assertEqual(hub.calls["POST", "pair"], 1)
+
     async def test_the_first_origin_that_answers_wins(self):
         hub = FakeHub(self)
         origin, pin = await hub.start()
@@ -89,3 +103,38 @@ class TestPairingExchange(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(malformed.exception.code, "invalid_code")
             self.assertEqual(hub.calls["POST", "pair"], 2)
             self.assertEqual(await redeem_code(session, origin, pin, CODE, "0.1.0"), "viewer-token-1")
+            self.assertEqual(hub.calls["GET", "vendors"], 1)
+
+    async def test_a_hub_that_reports_viewer_needs_no_permissions_probe(self):
+        hub = FakeHub(self)
+        hub.reports_pairing_role = True
+        origin, pin = await hub.start()
+        async with aiohttp.ClientSession() as session:
+            self.assertEqual(await redeem_code(session, origin, pin, CODE, "0.1.0"), "viewer-token-1")
+        self.assertEqual(hub.calls["GET", "vendors"], 0)
+        self.assertEqual(hub.revoked, [])
+
+    async def test_a_hub_that_reports_null_role_gets_its_token_back(self):
+        hub = FakeHub(self)
+        hub.reports_pairing_role = True
+        hub.full_access = True
+        origin, pin = await hub.start()
+        async with aiohttp.ClientSession() as session:
+            with self.assertRaises(HubError) as refused:
+                await redeem_code(session, origin, pin, CODE, "0.1.0")
+        self.assertEqual(refused.exception.code, "not_viewer")
+        self.assertEqual(hub.calls["GET", "vendors"], 0)
+        self.assertEqual(hub.revoked, ["viewer-token-1"])
+
+    async def test_a_failed_permissions_check_returns_the_unconfirmed_token(self):
+        hub = FakeHub(self)
+        hub.full_access = True
+        hub.failing["vendors"] = (503, {"error": "unavailable", "message": "Spoolman is unavailable"})
+        origin, pin = await hub.start()
+        async with aiohttp.ClientSession() as session:
+            with self.assertRaises(HubError) as refused:
+                await redeem_code(session, origin, pin, CODE, "0.1.0")
+        self.assertEqual(refused.exception.code, "cannot_pair")
+        self.assertEqual(str(refused.exception), "Spoolman is unavailable")
+        self.assertEqual(hub.calls["GET", "vendors"], 1)
+        self.assertEqual(hub.revoked, ["viewer-token-1"])

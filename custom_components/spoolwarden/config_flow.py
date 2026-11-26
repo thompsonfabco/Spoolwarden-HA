@@ -7,11 +7,11 @@ from homeassistant.helpers.storage import Store
 import voluptuous as vol
 from yarl import URL
 
-from .client import HubClient, HubError
-from .const import CONF_FINGERPRINT, CONF_ORIGIN, CONF_VIEWER_TOKEN, DOMAIN, VERSION
-from .pairing import (
-    PairTarget, find_hub, format_fingerprint, parse_address, redeem_code, require_viewer,
+from .client import HubClient, HubError, hub_id_from_info
+from .const import (
+    CONF_FINGERPRINT, CONF_HUB_ID, CONF_ORIGIN, CONF_ROLE, CONF_VIEWER_TOKEN, DOMAIN, ROLE_VIEWER, VERSION,
 )
+from .pairing import PairTarget, find_hub, format_fingerprint, parse_address, redeem_code
 
 
 class SpoolwardenConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -109,12 +109,27 @@ class SpoolwardenConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 session = async_get_clientsession(self.hass)
                 try:
+                    info = None
+                    previous_id = self._entry.data.get(CONF_HUB_ID) if self._entry else None
+                    other_ids = {
+                        entry.data[CONF_HUB_ID]
+                        for entry in self.hass.config_entries.async_entries(DOMAIN)
+                        if entry is not self._entry and entry.data.get(CONF_HUB_ID)
+                    }
+                    if previous_id or other_ids:
+                        public = HubClient(session, str(self._origin), self._fingerprint, None, VERSION)
+                        info = await public.get_json("/api/info")
+                        reported_id = hub_id_from_info(info)
+                        if reported_id in other_ids:
+                            return self.async_abort(reason="hub_already_linked")
+                        if previous_id and reported_id and reported_id != previous_id:
+                            return self.async_abort(reason="hub_identity_changed")
                     token = await redeem_code(
                         session, self._origin, self._fingerprint, user_input["code"].strip(), VERSION
                     )
-                    client = HubClient(session, str(self._origin), self._fingerprint, token, VERSION)
-                    await require_viewer(session, client, self._origin, self._fingerprint, token, VERSION)
-                    info = await client.get_json("/api/info")
+                    if info is None:
+                        client = HubClient(session, str(self._origin), self._fingerprint, token, VERSION)
+                        info = await client.get_json("/api/info")
                 except HubError as err:
                     if err.code == "certificate_changed":
                         return self.async_abort(reason="certificate_changed")
@@ -146,13 +161,21 @@ class SpoolwardenConfigFlow(ConfigFlow, domain=DOMAIN):
         data = {
             CONF_ORIGIN: str(self._origin),
             CONF_FINGERPRINT: self._fingerprint,
-            CONF_VIEWER_TOKEN: token,
+            CONF_VIEWER_TOKEN: str(token),
+            CONF_ROLE: getattr(token, "role", ROLE_VIEWER),
         }
+        reported_id = hub_id_from_info(info)
+        if reported_id:
+            data[CONF_HUB_ID] = reported_id
         if self._entry is None:
             return self.async_create_entry(title=title or self._origin.host, data=data)
-        if self._entry.unique_id != self._fingerprint:
-            # Another certificate may be another Hub: its event numbering is not this one's.
+        previous_id = self._entry.data.get(CONF_HUB_ID)
+        same_hub = bool(previous_id and previous_id == reported_id)
+        if self._entry.data[CONF_FINGERPRINT] != self._fingerprint and not same_hub:
+            # Older Hubs lack an ID, so a changed certificate can mean a different event history.
             await Store(self.hass, 1, f"{DOMAIN}.{self._entry.entry_id}.events").async_remove()
+        elif previous_id and not reported_id:
+            data[CONF_HUB_ID] = previous_id
         return self.async_update_reload_and_abort(
             self._entry, unique_id=self._fingerprint, title=title or self._entry.title, data=data
         )

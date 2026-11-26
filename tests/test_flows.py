@@ -195,8 +195,74 @@ class TestPairingFlow(FlowCase):
         self.assertIn("since_at", new.event_queries[0])
         self.assertIsNone(await store.async_load())
 
+    async def test_an_existing_entry_learns_the_hub_id_before_certificate_rotation(self):
+        hub = FakeHub(self)
+        hub_id = "1" * 32
+        origin, _ = await hub.start()
+        entry = await self.add_entry(hub, origin)
+        self.assertNotIn("hub_id", entry.data)
+        hub.pages["info"]["hub_id"] = hub_id
+        hub.failing["info"] = (503, {"error": "unavailable", "message": "Hub info unavailable"})
+        self.assertTrue(await self.hass.config_entries.async_reload(entry.entry_id))
+        self.assertEqual(entry.state, ConfigEntryState.LOADED)
+        self.assertNotIn("hub_id", entry.data)
+        del hub.failing["info"]
+        self.assertTrue(await self.hass.config_entries.async_reload(entry.entry_id))
+        self.assertEqual(entry.data["hub_id"], hub_id)
+        await hub.event_query(3)
+        event_requests = len(hub.event_queries)
+        store = Store(self.hass, 1, f"spoolwarden.{entry.entry_id}.events")
+        await store.async_save({"cursor": 9})
+        repair = await self.revoke_and_open_repair(entry, hub)
+        rotated_origin, rotated_pin = await hub.start()
+        asked = await self.flows.async_configure(repair, {"address": str(rotated_origin)})
+        self.assertEqual(asked["step_id"], "different_hub")
+        await self.flows.async_configure(repair, {"same_hub": True})
+        done = await self.flows.async_configure(repair, {"matches": True, "code": CODE})
+        self.assertEqual(done["reason"], "reauth_successful")
+        await self.hass.async_block_till_done()
+        self.assertEqual(entry.data["fingerprint"], rotated_pin)
+        self.assertEqual(entry.data["hub_id"], hub_id)
+        self.assertEqual(await store.async_load(), {"cursor": 9})
+        self.assertEqual((await hub.event_query(event_requests + 1))["since"], "9")
+
+    async def test_a_changed_hub_id_is_refused_before_redeeming_the_code(self):
+        hub = FakeHub(self)
+        hub.pages["info"]["hub_id"] = "1" * 32
+        origin, _ = await hub.start()
+        entry = await self.add_entry(hub, origin)
+        repair = await self.revoke_and_open_repair(entry, hub)
+        hub.pages["info"]["hub_id"] = "2" * 32
+        form = await self.flows.async_configure(repair, {"address": str(origin)})
+        self.assertEqual(form["step_id"], "confirm")
+        refused = await self.flows.async_configure(repair, {"matches": True, "code": CODE})
+        self.assertEqual(refused["reason"], "hub_identity_changed")
+        self.assertEqual(hub.calls["POST", "pair"], 1)
+        self.assertEqual(entry.data["hub_id"], "1" * 32)
+        self.assertEqual(entry.data["viewer_token"], "viewer-token-1")
+
+    async def test_a_rotated_certificate_cannot_create_a_duplicate_entry_for_the_same_hub(self):
+        hub = FakeHub(self)
+        hub.pages["info"]["hub_id"] = "1" * 32
+        origin, pin = await hub.start()
+        entry = await self.add_entry(hub, origin)
+        rotated_origin, rotated_pin = await hub.start()
+        self.assertNotEqual(rotated_pin, pin)
+        started = await self.flows.async_init("spoolwarden", context={"source": SOURCE_USER})
+        flow_id = started["flow_id"]
+        form = await self.flows.async_configure(flow_id, {"address": str(rotated_origin)})
+        self.assertEqual(form["step_id"], "confirm")
+        self.assertEqual(hub.calls["GET", "info"], 1)
+        refused = await self.flows.async_configure(flow_id, {"matches": True, "code": CODE})
+        self.assertEqual(refused["reason"], "hub_already_linked")
+        self.assertEqual(hub.calls["POST", "pair"], 1)
+        self.assertEqual(self.hass.config_entries.async_entries("spoolwarden"), [entry])
+        self.assertEqual(entry.data["fingerprint"], pin)
+
     async def test_reauth_cannot_take_a_hub_that_has_its_own_entry(self):
         first, second = FakeHub(self), FakeHub(self)
+        first.pages["info"]["hub_id"] = "1" * 32
+        second.pages["info"]["hub_id"] = "2" * 32
         first_origin, _ = await first.start()
         second_origin, _ = await second.start()
         entry = await self.add_entry(first, first_origin)
@@ -272,6 +338,12 @@ class TestRefresh(FlowCase):
         self.assertEqual(self.state(entry, "binary_sensor", "P2:problem").state, "off")
         self.assertEqual(self.state(entry, "sensor", "P2:state").state, "SLICING")
         self.assertEqual(entry.runtime_data.printers.update_interval, timedelta(seconds=10))
+        printers[0]["state"] = "connected"
+        klipper = hub.pages["printers/P1"]
+        for fields, expected in (({}, "off"), ({"print_fault": False}, "off"), ({"print_fault": True}, "on")):
+            klipper["status"] = printer_status("FAILED", **fields)
+            await entry.runtime_data.printers.async_refresh()
+            self.assertEqual(self.state(entry, "binary_sensor", "P1:problem").state, expected, fields)
         for state in ("connected", "cert_changed", "wrong_code", "klippy_not_ready", "offline"):
             printers[1]["state"] = state
             hub.pages["printers/P2"]["printer"] = printers[1]

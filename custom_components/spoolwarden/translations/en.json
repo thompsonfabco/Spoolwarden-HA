@@ -32,6 +32,8 @@
       "already_configured": "This Hub is already configured.",
       "unreachable": "Could not reach the advertised Hub over HTTPS.",
       "certificate_changed": "The Hub certificate changed. Start again and compare the new fingerprint.",
+      "hub_already_linked": "This Hub already has a Spoolwarden entry. Use Reconfigure on that entry to confirm the new certificate.",
+      "hub_identity_changed": "This is a different Spoolwarden Hub. Add it as a new integration entry.",
       "cannot_pair": "Could not verify the pairing. Start again with a new Home Assistant pairing code.",
       "reauth_successful": "The Hub is paired again.",
       "reconfigure_successful": "The Hub address was updated."

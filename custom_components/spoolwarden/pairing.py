@@ -11,11 +11,23 @@ import aiohttp
 from yarl import URL
 
 from .client import DEFAULT_TIMEOUT, HubClient, HubError, _https_origin
+from .const import ROLE_CONTROL, ROLE_VIEWER
 
 # A new Hub install takes 443 when it is free; older installs use 8710.
 DEFAULT_PORTS = (443, 8710)
 _HEX_64 = re.compile(r"[0-9a-fA-F]{64}")
 _NOT_VIEWER = "Use a code from spoolwarden pair --home-assistant on the Hub."
+
+
+class PairedToken(str):
+    """A pairing token string that also carries the Hub-assigned role."""
+
+    role: str
+
+    def __new__(cls, token: str, role: str) -> "PairedToken":
+        obj = super().__new__(cls, token)
+        obj.role = role
+        return obj
 
 
 @dataclass(frozen=True)
@@ -113,14 +125,14 @@ async def _hub_message(response: aiohttp.ClientResponse, fallback: str) -> str:
 
 async def redeem_code(
     session: aiohttp.ClientSession, origin: URL, fingerprint: str, code: str, version: str
-) -> str:
+) -> PairedToken:
     """Exchange the code over the verified connection, without following redirects."""
-    if not re.fullmatch(r"[0-9]{6}", code):
+    if not re.fullmatch(r"[0-9]{3} ?[0-9]{3}", code):
         raise HubError("invalid_code", "Enter the six-digit Home Assistant pairing code.")
     try:
         async with session.post(
             origin / "api/pair",
-            json={"code": code},
+            json={"code": code.replace(" ", "")},
             headers={"X-Spoolwarden-Client": f"home-assistant/{version}"},
             ssl=aiohttp.Fingerprint(bytes.fromhex(fingerprint)),
             timeout=aiohttp.ClientTimeout(total=DEFAULT_TIMEOUT),
@@ -140,24 +152,31 @@ async def redeem_code(
             token = body.get("token") if isinstance(body, dict) else None
             if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
                 raise HubError("cannot_pair", "The Hub did not issue a usable pairing token.")
-            if "role" in body and body["role"] != "viewer":
-                raise HubError("not_viewer", _NOT_VIEWER)
-            return token
     except aiohttp.ServerFingerprintMismatch:
         raise HubError("certificate_changed", "The Hub certificate changed during pairing.") from None
     except (aiohttp.ClientError, TimeoutError):
         raise HubError("unreachable", "Could not reach the Hub for pairing.") from None
 
+    if "role" not in body:
+        client = HubClient(session, str(origin), fingerprint, token, version)
+        await _require_legacy_viewer(session, client, origin, fingerprint, token, version)
+        role = ROLE_VIEWER
+    elif body["role"] not in (ROLE_VIEWER, ROLE_CONTROL):
+        await _revoke(session, origin, fingerprint, token, version)
+        raise HubError("not_viewer", _NOT_VIEWER)
+    else:
+        role = body["role"]
+    return PairedToken(token, role)
 
-async def require_viewer(
+
+async def _require_legacy_viewer(
     session: aiohttp.ClientSession, client: HubClient, origin: URL, fingerprint: str, token: str, version: str
 ) -> None:
     """Refuse a token that is not read-only.
 
-    The pairing answer carries no role, so ask for a route a viewer may not read: the Hub
-    answers a viewer token with 403 forbidden. Anything else means the code was not a Home
-    Assistant code, so the new token is given back to the Hub before it is refused. A probe
-    that fails any other way leaves the pairing unconfirmed and is refused without a guess.
+    Older Hubs omit the role, so ask for a route a viewer may not read: the Hub
+    answers a viewer token with 403 forbidden. Return any unconfirmed token to the pinned Hub
+    before refusing it. A changed certificate prevents the cleanup request.
     """
     try:
         await client.get_json("/api/vendors")
@@ -166,9 +185,11 @@ async def require_viewer(
             return
         if err.code == "certificate_changed":
             raise
-        raise HubError("cannot_pair", err.hub_message or "The Hub did not confirm the new token.") from None
+        refusal = HubError("cannot_pair", err.hub_message or "The Hub did not confirm the new token.")
+    else:
+        refusal = HubError("not_viewer", _NOT_VIEWER)
     await _revoke(session, origin, fingerprint, token, version)
-    raise HubError("not_viewer", _NOT_VIEWER)
+    raise refusal
 
 
 async def _revoke(session: aiohttp.ClientSession, origin: URL, fingerprint: str, token: str, version: str) -> None:

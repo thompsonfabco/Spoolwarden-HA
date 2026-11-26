@@ -69,7 +69,7 @@ class PrinterBinarySensor(CoordinatorEntity, BinarySensorEntity):
             return state == "PAUSE" if state and state != "UNKNOWN" else None
         state = (data.get("printer") or {}).get("state")
         return bool(
-            status.get("print_error") or status.get("hms")
+            status.get("print_fault") is True or status.get("print_error") or status.get("hms")
             or state in ("offline", "wrong_code", "cert_changed", "unauthorized",
                          "klippy_not_ready", "needs_developer_mode")
         ) if state else None

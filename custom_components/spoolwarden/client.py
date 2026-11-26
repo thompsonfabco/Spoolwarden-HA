@@ -15,6 +15,12 @@ DEFAULT_TIMEOUT = 10.0
 MAX_TIMEOUT = 65.0  # /api/events may wait 55 seconds on the Hub.
 
 
+def hub_id_from_info(info: object) -> str | None:
+    """Read the stable Hub ID from a compatible /api/info response."""
+    value = info.get("hub_id") if isinstance(info, dict) else None
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) else None
+
+
 class HubError(Exception):
     """A Hub request failure with a stable code and any HTTP status received."""
 
@@ -49,7 +55,7 @@ class HubClient:
     """Use the caller's TCP session and an already verified SHA-256 certificate pin."""
 
     def __init__(self, session: aiohttp.ClientSession, origin: str, fingerprint: str,
-                 viewer_token: str, version: str) -> None:
+                 viewer_token: str | None, version: str) -> None:
         self._origin = _https_origin(origin)
         if not re.fullmatch(r"[0-9a-fA-F]{64}", fingerprint):
             raise ValueError("The Hub fingerprint must be a 64-digit SHA-256 hex digest.")
@@ -60,9 +66,10 @@ class HubClient:
         self._pin = aiohttp.Fingerprint(bytes.fromhex(fingerprint))
         self._headers = {
             "Accept": "application/json",
-            "Authorization": f"Bearer {viewer_token}",
             "X-Spoolwarden-Client": f"home-assistant/{version}",
         }
+        if viewer_token is not None:
+            self._headers["Authorization"] = f"Bearer {viewer_token}"
 
     async def get_json(self, path: str, *, params: Mapping[str, str | int] | None = None,
                        timeout: float = DEFAULT_TIMEOUT) -> Any:
@@ -75,10 +82,30 @@ class HubClient:
             except (aiohttp.ContentTypeError, ValueError):
                 raise HubError("invalid_json", "The Hub did not return valid JSON.", response.status) from None
 
+    async def post_json(self, path: str, body: Any = None, *, timeout: float = DEFAULT_TIMEOUT) -> Any:
+        """POST JSON to a Hub API path, with a bounded total timeout in seconds."""
+        if timeout is None:
+            raise ValueError("A JSON request needs a total timeout.")
+        payload = {} if body is None else body
+        async with self._open_request("POST", path, json=payload, timeout=timeout) as response:
+            try:
+                return await response.json()
+            except (aiohttp.ContentTypeError, ValueError):
+                raise HubError("invalid_json", "The Hub did not return valid JSON.", response.status) from None
+
     @asynccontextmanager
     async def open_get(self, path: str, *, params: Mapping[str, str | int] | None = None,
                        timeout: float | None = DEFAULT_TIMEOUT) -> AsyncIterator[aiohttp.ClientResponse]:
         """Open a pinned response, using a bounded read interval on live streams."""
+        async with self._open_request("GET", path, params=params, timeout=timeout) as response:
+            yield response
+
+    @asynccontextmanager
+    async def _open_request(
+        self, method: str, path: str, *, params: Mapping[str, str | int] | None = None,
+        json: Any = None, timeout: float | None = DEFAULT_TIMEOUT,
+    ) -> AsyncIterator[aiohttp.ClientResponse]:
+        """Open a pinned HTTP request, with a bounded read interval on live streams."""
         if (not path.startswith("/api/") or "#" in path or "\\" in path
                 or any(ord(char) < 32 or ord(char) == 127 for char in path)):
             raise ValueError("Use an origin-relative /api/ path on the configured Hub.")
@@ -92,8 +119,8 @@ class HubClient:
         limit = (aiohttp.ClientTimeout(total=timeout) if timeout is not None else
                  aiohttp.ClientTimeout(sock_connect=DEFAULT_TIMEOUT, sock_read=DEFAULT_TIMEOUT))
         try:
-            async with self._session.get(
-                target, params=params, headers=self._headers, ssl=self._pin,
+            async with self._session.request(
+                method, target, params=params, json=json, headers=self._headers, ssl=self._pin,
                 allow_redirects=False, raise_for_status=False, timeout=limit,
             ) as response:
                 status = response.status

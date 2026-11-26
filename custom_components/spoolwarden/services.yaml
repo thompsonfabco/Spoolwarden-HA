@@ -1,0 +1,101 @@
+pause_print:
+  name: Pause print
+  description: Pause the active print on a Spoolwarden-managed printer.
+  fields:
+    printer_id:
+      name: Printer ID
+      description: The Spoolwarden printer ID or serial.
+      required: true
+      example: "01P00A000000000"
+      selector:
+        text:
+
+resume_print:
+  name: Resume print
+  description: Resume a paused print on a Spoolwarden-managed printer.
+  fields:
+    printer_id:
+      name: Printer ID
+      description: The Spoolwarden printer ID or serial.
+      required: true
+      example: "01P00A000000000"
+      selector:
+        text:
+
+stop_print:
+  name: Stop print
+  description: Stop the active print on a Spoolwarden-managed printer.
+  fields:
+    printer_id:
+      name: Printer ID
+      description: The Spoolwarden printer ID or serial.
+      required: true
+      example: "01P00A000000000"
+      selector:
+        text:
+
+set_light:
+  name: Set printer light
+  description: Turn the chamber light on or off on a Spoolwarden-managed printer.
+  fields:
+    printer_id:
+      name: Printer ID
+      description: The Spoolwarden printer ID or serial.
+      required: true
+      example: "01P00A000000000"
+      selector:
+        text:
+    "on":
+      name: Light on
+      description: Whether to turn the chamber light on (true) or off (false).
+      required: true
+      example: true
+      selector:
+        boolean:
+
+load_spool:
+  name: Load spool into slot
+  description: Load a Spoolman spool into a printer slot through the Spoolwarden Hub.
+  fields:
+    printer_id:
+      name: Printer ID
+      description: The Spoolwarden printer ID or serial.
+      required: true
+      example: "01P00A000000000"
+      selector:
+        text:
+    slot:
+      name: Slot label
+      description: The slot label on the printer (for example A1 or Ext).
+      required: true
+      example: "A1"
+      selector:
+        text:
+    spool_id:
+      name: Spool ID
+      description: The numeric Spoolman spool ID to load.
+      required: true
+      example: 12
+      selector:
+        number:
+          min: 1
+          mode: box
+
+unload_slot:
+  name: Unload printer slot
+  description: Unload the current spool from a printer slot through the Spoolwarden Hub.
+  fields:
+    printer_id:
+      name: Printer ID
+      description: The Spoolwarden printer ID or serial.
+      required: true
+      example: "01P00A000000000"
+      selector:
+        text:
+    slot:
+      name: Slot label
+      description: The slot label on the printer (for example A1 or Ext).
+      required: true
+      example: "A1"
+      selector:
+        text:
