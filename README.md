@@ -29,7 +29,7 @@ To revoke the credentials, run `sudo spoolwarden devices` on the Hub to find the
 
 ## Tests
 
-The tests start Home Assistant and a local TLS server posing as a Hub, so they need Linux and `ffmpeg` on `PATH`. They do not run on Windows. Install the pinned versions in a virtual environment and run from the repository root:
+The tests start Home Assistant and a local TLS server that simulates the Hub, so they need Linux and `ffmpeg` on `PATH`. They do not run on Windows. Install the pinned versions in a virtual environment and run from the repository root:
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r requirements_test.txt
