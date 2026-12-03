@@ -35,3 +35,7 @@ The tests start Home Assistant and a local TLS server that simulates the Hub, so
 python3 -m venv .venv && .venv/bin/pip install -r requirements_test.txt
 .venv/bin/python -m unittest discover -s tests
 ```
+
+## Project website
+
+Visit [Spoolwarden — Thompson FabCo](https://thompsonfabco.com/) for feature overviews, documentation and project architecture.
